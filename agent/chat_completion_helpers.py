@@ -19,7 +19,6 @@ import re
 import sys
 import threading
 import time
-import hermes_time
 import uuid
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1974,7 +1973,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     from agent.fallback_cooldown import (
         _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
     )
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    from agent.fallback_notice import announce_fallback_switch, fallback_switch_notice
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
@@ -2002,14 +2001,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             old_model, old_provider = bound
             fb_model = agent.model  # normalized by the binder
             rewrite_prompt_model_identity(agent, fb_model, fb_provider)
-
-            notice = (
-                f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
-                f"({fallback_trigger_text(agent, reason)}); using {fb_model} via {fb_provider}.")
-            if cooldown_seconds is not None:
-                remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
-                notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
-            announce_fallback_switch(agent, notice)
+            announce_fallback_switch(agent, fallback_switch_notice(
+                agent, reason, old_model, old_provider, fb_model, fb_provider, cooldown_seconds))
             # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
             # provenance so the restore path only emits a recovery notice after a real fallback.
             agent._provider_fallback_active = True

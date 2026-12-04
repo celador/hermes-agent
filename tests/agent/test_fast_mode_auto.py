@@ -159,12 +159,12 @@ _FAST_KWARGS = {"model": "claude-opus-5", "extra_body": {"speed": "fast"}}
 
 
 def test_unprovisioned_detects_only_zero_limit_fast_429s():
-    assert fast_mode.fast_mode_unprovisioned(_FastRateLimitError("0"), _FAST_KWARGS) is True
+    assert fast_mode.fast_mode_refusal(_FastRateLimitError("0"), _FAST_KWARGS) == "capacity"
     # A real limit that ran out is transient: the retry-after path handles it.
-    assert fast_mode.fast_mode_unprovisioned(_FastRateLimitError("2000000"), _FAST_KWARGS) is False
+    assert fast_mode.fast_mode_refusal(_FastRateLimitError("2000000"), _FAST_KWARGS) is None
     # The request has to have asked for fast speed.
-    assert fast_mode.fast_mode_unprovisioned(_FastRateLimitError("0"), {"model": "claude-opus-5"}) is False
-    assert fast_mode.fast_mode_unprovisioned(RuntimeError("boom"), _FAST_KWARGS) is False
+    assert fast_mode.fast_mode_refusal(_FastRateLimitError("0"), {"model": "claude-opus-5"}) is None
+    assert fast_mode.fast_mode_refusal(RuntimeError("boom"), _FAST_KWARGS) is None
 
 
 def test_unavailable_model_drops_speed_for_the_session_and_only_that_model():
@@ -183,14 +183,15 @@ def test_unavailable_model_drops_speed_for_the_session_and_only_that_model():
 def test_recovery_retries_at_standard_speed_before_classification():
     from agent.turn_recovery import recover_before_classification
 
-    printed = []
+    shown = []
     agent = SimpleNamespace(
         model="claude-opus-5", provider="anthropic", log_prefix="", _fast_mode_unavailable_models=set(),
-        _vprint=lambda *a, **k: printed.append(" ".join(str(x) for x in a)),
+        _emit_status_kind=lambda kind, message, origin: shown.append((kind, message)),
     )
     retry, prompt = recover_before_classification(
         agent, _FastRateLimitError("0"), messages=[], api_messages=[], api_kwargs=_FAST_KWARGS, active_system_prompt="sys",
     )
     assert (retry, prompt) == (True, "sys")
     assert agent._fast_mode_unavailable_models == {"claude-opus-5"}
-    assert any("standard speed" in line for line in printed)
+    assert [kind for kind, _ in shown] == [fast_mode.FAST_UNAVAILABLE_STATUS_KIND]
+    assert "normal speed" in shown[0][1]

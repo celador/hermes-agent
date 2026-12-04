@@ -78,6 +78,29 @@ def fallback_trigger_text(agent, reason: FailoverReason | None) -> str:
     return f"{label}: {detail}"
 
 
+def fallback_switch_notice(agent, reason: FailoverReason | None, old_model: str, old_provider: str,
+                           fb_model: str, fb_provider: str, cooldown_seconds) -> str:
+    """The switch line for a fallback route just bound (skipped chain entries never reach here), carrying
+    the ``provider.status`` ``fallback`` payload: the route that could not respond and the one that
+    answers next. Should that one fail too, the next switch announces its own successor, so the last
+    event of a turn names the route that answered."""
+    import math
+
+    import hermes_time
+    from agent.status_output import with_provider_status
+    from gateway.warning_notifications import DiagnosticText
+    notice = (
+        f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
+        f"({fallback_trigger_text(agent, reason)}); using {fb_model} via {fb_provider}.")
+    if cooldown_seconds is not None:
+        remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
+        notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
+    return with_provider_status(
+        DiagnosticText(notice), FALLBACK_STATUS_KIND, provider=str(old_provider or ""), model=str(old_model or ""),
+        to_provider=str(fb_provider or ""), to_model=str(fb_model or ""),
+        reason=str(getattr(reason, "value", None) or reason or ""))
+
+
 def fallback_notice_hidden(agent) -> bool:
     """A background wake turn (a completed process, a plugin's scheduled check: no user message) shows
     no switch notice. Most of those turns end silent, and the notice is posted before anyone knows,
@@ -131,7 +154,9 @@ def announce_fallback_switch(agent, notice: str) -> None:
     agent._hidden_fallback_notice = None
     from gateway.warning_notifications import DiagnosticText
     try:
-        agent._emit_status_kind(FALLBACK_STATUS_KIND, DiagnosticText(notice), origin="fallback_switch")
+        # A switch notice built by ``fallback_switch_notice`` is already one (and carries its routes).
+        text = notice if isinstance(notice, DiagnosticText) else DiagnosticText(notice)
+        agent._emit_status_kind(FALLBACK_STATUS_KIND, text, origin="fallback_switch")
     except Exception:  # health: allow BLE001 -- a surface failure must never fail the switch itself
         logger.debug("fallback switch notice failed to emit", exc_info=True)
 

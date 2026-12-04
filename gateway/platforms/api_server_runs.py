@@ -253,6 +253,22 @@ def _run_event(run_id: str, name: str, **fields: Any) -> dict[str, Any]:
     return {"event": name, "run_id": run_id, "timestamp": time.time(), **fields}
 
 
+def _make_provider_status_cb(self, run, loop: asyncio.AbstractEventLoop) -> Callable[..., None]:
+    """The agent's ``status_callback`` for one run: a status line carrying a ``provider.status`` payload
+    (a fallback switch naming the route that answers next, Fast mode refused and the turn continuing at
+    normal speed) becomes that run event; every other status line stays off the run stream."""
+    from agent.status_output import PROVIDER_STATUS_ATTR
+    run_id = run.run_id
+
+    def _status_cb(kind: str, message: Any = None) -> None:
+        payload = getattr(message, PROVIDER_STATUS_ATTR, None)
+        if not isinstance(payload, dict) or not payload.get("kind") or run_id not in self._run_streams:
+            return
+        with suppress(Exception):
+            loop.call_soon_threadsafe(run.put_event, _run_event(run_id, "provider.status", **payload))
+    return _status_cb
+
+
 def terminal_run_status(result: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Map a ``run_conversation`` result to its terminal run status and the wire fields every
     terminal event/status carries. An interrupted turn is ``cancelled``; a turn that ended
@@ -1156,8 +1172,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
 
             with observe_api_controls(run.admission, _control_cb):
                 result, usage = await observe_api_turn(
-                    run.admission, stream_delta_callback=_text_cb,
-                    tool_start_callback=_tool_start, tool_complete_callback=_tool_complete)
+                    run.admission, stream_delta_callback=_text_cb, tool_start_callback=_tool_start,
+                    tool_complete_callback=_tool_complete, status_callback=_make_provider_status_cb(self, run, loop))
             # The canonical turn has no agent object here; the served pair rides on the
             # committed usage/result runtime metadata when the turn recorded one.
             served_runtime = ((usage or {}).get("runtime") if isinstance(usage, dict) else None) or (
@@ -1166,7 +1182,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             with self._profile_scope(run.request_profile):
                 agent = self._create_agent(
                     stream_delta_callback=_text_cb, tool_progress_callback=self._make_run_event_callback(run_id, loop),
-                    interim_assistant_callback=_interim_cb, **run.agent_kwargs)
+                    interim_assistant_callback=_interim_cb, status_callback=_make_provider_status_cb(self, run, loop),
+                    **run.agent_kwargs)
             self._active_run_agents[run_id] = agent
             approval_notify = _make_approval_notify(self, run, _api_server=_api_server)
             result, usage, served_runtime = await _submit_api_worker(

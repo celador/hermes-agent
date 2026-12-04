@@ -14,6 +14,21 @@ from agent.session_activity import ActivityProvenance
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
 
+#: Attribute a status message may carry: the structured ``provider.status`` payload (kind, provider, model,
+#: ...) that ``/v1/runs`` streams to API clients beside the plain line other surfaces show.
+PROVIDER_STATUS_ATTR = "provider_status"
+
+
+class StatusText(str):
+    """A plain status line that can carry :data:`PROVIDER_STATUS_ATTR` (``DiagnosticText`` lines can too)."""
+
+
+def with_provider_status(text: str, kind: str, **fields) -> str:
+    """*text* carrying a ``provider.status`` payload; empty fields are dropped. *text* must be a ``str``
+    subclass instance (``StatusText``, ``DiagnosticText``) so it can hold the attribute."""
+    setattr(text, PROVIDER_STATUS_ATTR, {"kind": kind, **{k: v for k, v in fields.items() if v not in (None, "")}})
+    return text
+
 
 def deliver_kept_startup_notices(agent) -> None:
     """Hand *agent*'s turn the notices a migration kept for the home (a gateway start, a CLI resolution, an
