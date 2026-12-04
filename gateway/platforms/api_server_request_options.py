@@ -48,6 +48,23 @@ def _request_service_tier(model_options: Any) -> Any:
     return _REQUEST_OPTION_MISSING
 
 
+# LOCAL PATCH (Otto voice turns skip external memory; card t_cea0ede7)
+def _request_skip_memory(model_options: Any) -> bool:
+    """True when the request opts this run out of the external memory provider
+    (``{"memory": false}`` or ``{"skip_memory": true}``): no prefetch, no memory-context
+    injection and no turn sync for that run. Built-in MEMORY.md/USER.md stay. Anything
+    else (absent, malformed) keeps memory on."""
+    if not isinstance(model_options, dict):
+        return False
+    from gateway.platforms.api_server import _coerce_request_bool
+
+    if "skip_memory" in model_options and _coerce_request_bool(model_options.get("skip_memory"), default=False):
+        return True
+    if "memory" in model_options:
+        return not _coerce_request_bool(model_options.get("memory"), default=True)
+    return False
+
+
 def _request_agent_overrides(
     body: Any, *, virtual_model: Optional[str] = None, allow_bare_model: bool = True
 ) -> dict[str, Any]:

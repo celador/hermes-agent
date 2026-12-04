@@ -253,7 +253,8 @@ def _clean_request_string(value: Any) -> Optional[str]:
 # model_options decoding lives in the topical sibling (line-cap offset);
 # re-exported here so importers are unaffected.
 from gateway.platforms.api_server_request_options import (
-    _request_agent_overrides, _request_reasoning_config, _request_service_tier)
+    _request_agent_overrides, _request_reasoning_config, _request_service_tier,
+    _request_skip_memory)  # LOCAL PATCH (t_cea0ede7)
 
 
 def _apply_runtime_agent_overrides(
@@ -2202,6 +2203,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from agent.primary_auth_fallback import RUNTIME_KEY, attach_primary_auth_failure, failure_for_route, route_snapshot
         _primary_auth_failure, resolved_route = runtime_kwargs.pop(RUNTIME_KEY, None), route_snapshot(runtime_kwargs)
         request_reasoning_config, request_service_tier = _request_reasoning_config(model_options), _request_service_tier(model_options)
+        request_skip_memory = _request_skip_memory(model_options)  # LOCAL PATCH (t_cea0ede7)
         model, session_override, request_model, request_provider = self._select_agent_runtime(
             runtime_kwargs, model,
             requested_model=requested_model, requested_provider=requested_provider, route=route,
@@ -2245,7 +2247,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "gateway_session_key": gateway_session_key,
             # The session's provider from the previous request, so its queued recall reaches this turn
             # (#120116); checked back in by the turn's finally.
-            "memory_manager": self._memory_sessions.checkout(session_id)}
+            # LOCAL PATCH (t_cea0ede7): model_options memory:false skips the external provider for this
+            # run only and leaves the session's parked manager untouched for the next normal turn.
+            "skip_memory": request_skip_memory,
+            "memory_manager": None if request_skip_memory else self._memory_sessions.checkout(session_id)}
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
         agent = AIAgent(**agent_kwargs)
