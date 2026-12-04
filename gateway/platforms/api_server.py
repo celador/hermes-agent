@@ -628,14 +628,6 @@ def check_api_server_requirements() -> bool:
 _CORS_HEADERS = {
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Hermes-Session-Id"}
-_SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
-    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "X-XSS-Protection": "0",
-    "Referrer-Policy": "no-referrer"}
 
 if AIOHTTP_AVAILABLE:
     @web.middleware
@@ -675,15 +667,10 @@ if AIOHTTP_AVAILABLE:
             # proper 413, not the handler's 400 "Invalid JSON".
             return _error_response("Request body too large.", 413, code="body_too_large")
 
-    @web.middleware
-    async def security_headers_middleware(request, handler):
-        """Add security headers to all responses (including errors)."""
-        response = await handler(request)
-        for k, v in _SECURITY_HEADERS.items():
-            response.headers.setdefault(k, v)
-        return response
+    # LOCAL PATCH (gateway gzip, t_ad64f4d6/t_f05584ae; commit 406f2f9ebb, not upstream)
+    from gateway.platforms.api_server_response_middleware import gzip_middleware, security_headers_middleware
 else:
-    cors_middleware = body_limit_middleware = security_headers_middleware = None  # type: ignore
+    cors_middleware = body_limit_middleware = security_headers_middleware = gzip_middleware = None  # type: ignore
 
 _MEDIA_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp", ".bmp": "image/bmp"}
@@ -3941,7 +3928,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
             mws = [mw for mw in (  # the config guard outermost: entering a profile scope reads config
                 config_unavailable_middleware, self._make_profile_prefix_middleware(), cors_middleware,
-                body_limit_middleware, security_headers_middleware) if mw is not None]
+                body_limit_middleware, security_headers_middleware, gzip_middleware) if mw is not None]
             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
             assert self._app is not None
             # Native routes + multiplex /p/<profile>/ mirrors (the prefix middleware validates and
