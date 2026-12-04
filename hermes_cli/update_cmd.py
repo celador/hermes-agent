@@ -1014,12 +1014,61 @@ def _resolved_commit(git_cmd, ref: str) -> str:
     return (_git_run(git_cmd, ["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"]).stdout or "").strip()
 
 
+def _in_place_branch(git_cmd, branch) -> str | None:
+    """LOCAL PATCH (t_7c802ea6): the named branch a release merges into, or None (upstream path)."""
+    current = (_git_run(git_cmd, ["branch", "--show-current"]).stdout or "").strip()
+    if not current or current == branch:
+        return None
+    in_place = False
+    with _best_effort("Could not read updates.parked_branch_strategy: %s"):
+        in_place = _updates_config().get("parked_branch_strategy", "switch") == "update_in_place"
+    return current if in_place else None
+
+
+def _release_merged_in_place(git_cmd, branch, target_sha) -> bool:
+    """LOCAL PATCH (t_7c802ea6): HEAD is a maintained branch that already contains *target_sha*."""
+    return bool(_in_place_branch(git_cmd, branch)) and _git_run(
+        git_cmd, ["merge-base", "--is-ancestor", target_sha, "HEAD"]).returncode == 0
+
+
+def _merge_release_in_place(git_cmd, branch, target_sha) -> bool:
+    """LOCAL PATCH (keep a maintained branch across release updates, t_7c802ea6).
+
+    Upstream lands a release (stable channel tag) detached at its commit, so a checkout on a
+    maintained local branch silently stops running that branch's commits (the 2026-12-04 Desktop
+    update dropped every local patch this way). With ``updates.parked_branch_strategy:
+    update_in_place`` and HEAD on a named branch other than *branch*, merge the release INTO that
+    branch instead, as the same setting already does for ``origin/<branch>``: a
+    ``pre-update-<stamp>`` tag first, and on a conflict ``merge --abort`` and stop (exit 1) with the
+    branch and tree exactly as they were. Returns False (upstream behaviour) in every other case.
+    """
+    current = _in_place_branch(git_cmd, branch)
+    if current is None:
+        return False
+    print(f"  ℹ On branch '{current}' — merging release {target_sha[:10]} into it "
+          "(updates.parked_branch_strategy: update_in_place; local commits preserved).")
+    _git_run(git_cmd, ["tag", f"pre-update-{_time.strftime('%Y%m%d-%H%M%S')}"])
+    merged = _git_run(git_cmd, ["merge", "--no-edit", "-m",
+                                f"Merge release {target_sha[:10]} into {current} (hermes update)", target_sha])
+    if merged.returncode != 0:
+        _git_run(git_cmd, ["merge", "--abort"])
+        print(f"✗ Release {target_sha[:10]} conflicts with local commits on '{current}' — update stopped;"
+              " the branch and the running code are unchanged.")
+        print(f"  Resolve manually: cd {_m().PROJECT_ROOT} && git merge {target_sha}")
+        print("  Then re-run the update. Local work is untouched.")
+        _record_stop("merge_conflict")
+        sys.exit(1)
+    return True
+
+
 def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> None:
     """The principal pull's one checkout move onto *target_sha*; exits when it cannot be made."""
     # merge --ff-only the already-fetched commit instead of `git pull`, which would do a
     # SECOND network fetch. Every move names ``target_sha``, never the ref: a ref that moves
     # after the arm cannot land a commit the marker and the debt do not name (review O3).
     if merge_ref != f"origin/{branch}":
+        if _merge_release_in_place(git_cmd, branch, target_sha):  # LOCAL PATCH (t_7c802ea6)
+            return
         # Keep detached local commits reachable, too. Named branches are
         # untouched by checkout --detach; an autostash protects dirty files.
         _park_detached_head(git_cmd, _m().PROJECT_ROOT, branch)
@@ -1399,8 +1448,10 @@ def _prepare_checkout_for_update(
     if release_tag:
         # An ancestor release still needs applying when switching channels.
         head_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
+        # LOCAL PATCH (t_7c802ea6): a maintained branch that already merged this release is up to date.
+        merged_already = head_sha != target_ref and _release_merged_in_place(git_cmd, branch, target_ref)
         return _CheckoutPlan(
-            auto_stash_ref=auto_stash_ref, commit_count=0 if head_sha == target_ref else -1,
+            auto_stash_ref=auto_stash_ref, commit_count=0 if head_sha == target_ref or merged_already else -1,
             in_place_update=True, parked_branch_switched=False,
             prompt_for_restore=prompt_for_restore, switch_block_reason=None, upstream_checked=True)
 
@@ -1744,6 +1795,8 @@ def _apply_pulled_update(
     if completion_request is not None:
         observed = _capture_head_sha(git_cmd, _m().PROJECT_ROOT) or post_pull_sha
         pinned = completion_request.get("expected_sha")
+        if pinned is not None and observed != pinned and _release_merged_in_place(git_cmd, branch, pinned):
+            pinned = observed  # LOCAL PATCH (t_7c802ea6): the release merged into the maintained branch
         if pinned is not None and observed != pinned:
             print("✗ Checkout no longer matches the selected channel commit. No completion was applied.")
             _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
