@@ -2253,6 +2253,23 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "memory_manager": None if request_skip_memory else self._memory_sessions.checkout(session_id)}
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
+            # LOCAL PATCH (Irios Fast toggle on /v1/runs; chat 2026-10-07): a static tier only becomes
+            # request params (Anthropic `speed`, OpenAI `service_tier`) when resolved into
+            # request_overrides, as the messaging gateway does (gateway/run_turn_prepare.py).
+            # Without this, model_options {"fast": true} on /v1/runs is a silent no-op.
+            from agent.fast_mode import STATIC_TIERS
+            if request_service_tier in STATIC_TIERS:
+                try:
+                    from gateway.run import _deep_merge_request_overrides
+                    from hermes_cli.models import resolve_fast_mode_overrides
+                    fast_overrides = resolve_fast_mode_overrides(
+                        model, provider=runtime_kwargs.get("provider"), base_url=runtime_kwargs.get("base_url"),
+                        tier=request_service_tier) or {}
+                    if fast_overrides:
+                        agent_kwargs["request_overrides"] = _deep_merge_request_overrides(
+                            dict(agent_kwargs.get("request_overrides") or {}), fast_overrides)
+                except Exception:
+                    logger.debug("fast-mode overrides not applied", exc_info=True)
         agent = AIAgent(**agent_kwargs)
         attach_primary_auth_failure(agent, failure_for_route(_primary_auth_failure, resolved_route, runtime_kwargs))
         route_source = (
