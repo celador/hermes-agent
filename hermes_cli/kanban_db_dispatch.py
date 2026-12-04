@@ -2469,9 +2469,17 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
-    """The profile owner executes; this subprocess only waits for its receipt."""
+    """The profile owner executes; this subprocess only waits for its receipt.
+
+    ``-P`` (safe_path): the worker starts with ``cwd=workspace``, and a plain ``-m`` puts that cwd
+    first on ``sys.path``. When the workspace is a checkout or worktree of Hermes itself, the
+    worker then imports the workspace's ``hermes_bootstrap``, which resolves the install root to
+    the workspace and refuses to boot ("no dependency environment is committed for this install").
+    The worker must run the dispatching install's tree, which ``pin_hermes_tree_on_pythonpath``
+    puts on its PYTHONPATH.
+    """
     import sys
-    return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
