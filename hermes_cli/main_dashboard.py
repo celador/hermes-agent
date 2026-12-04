@@ -444,6 +444,18 @@ def _dashboard_cmdline_for_pid(pid: int) -> list[str] | None:
                 raw = f.read()
             argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
             return argv or None
+        # LOCAL PATCH (dashboard respawn argv on macOS; autostash 20261025-013937): ``ps -o command=``
+        # joins argv with bare spaces, so the launcher's ``python -I -c "<multi-line bootstrap>"``
+        # backend comes back from shlex as ``[python, -I, -c, import, os, ...]`` and a respawn dies on
+        # SyntaxError. The kernel's argv (psutil: KERN_PROCARGS2) keeps the boundaries.
+        if sys.platform == "darwin":
+            try:
+                import psutil
+                exact = [str(a) for a in psutil.Process(pid).cmdline()]
+            except Exception:  # noqa: BLE001 -- fall back to the ps text below
+                exact = []
+            if exact:
+                return exact
         result = _run_probe(["ps", "-p", str(pid), "-o", "command="], timeout=10)
         if result.returncode != 0:
             return None
