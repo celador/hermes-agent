@@ -79,6 +79,24 @@ _RESPONSE_FRAME_RE = re.compile(
     rf"(?m)^{re.escape(_RESPONSE_FRAME)}(\d+)\n{re.escape(_RESPONSE_HEADING)}")
 
 
+def _framed_text(text: str) -> str:
+    """LOCAL PATCH (t_ec40d02e): a run-document section exactly as it lands on disk.
+
+    Gateway-owned runs reach the archive through the state.db result copy, which
+    ``gateway.session_results`` redacts (``security.redact_secrets``) AFTER the document is
+    built. Masking can change a section's length (``+978307200`` -> ``+978****7200``); a frame
+    measured before it misses the boundary and ``context_from`` silently falls back to an older
+    archive. Redacting here first makes the storage pass a no-op on framed sections.
+    """
+    text = _sched._normalize_newlines(text)
+    try:
+        from agent.redact import redact_sensitive_text
+        return redact_sensitive_text(text)
+    except Exception:  # the storage pass still redacts; only the frame's precision is lost
+        logger.warning("Cron run document: redaction before framing failed", exc_info=True)
+        return text
+
+
 def _job_doc_header(job_name: str, job_id: str, now_iso: str, mode: str) -> str:
     """Common markdown header for the short-circuit run docs (no_agent / monitor)."""
     return (
@@ -112,6 +130,16 @@ def _archive_answer(archive: str) -> str | None:
             and archive.find(_PROMPT_HEADING) == prompt_frame.end() - len(_PROMPT_HEADING)):
         response_start = prompt_frame.end() + int(prompt_frame.group(1)) + len(_PROMPT_SEPARATOR)
         frame = _RESPONSE_FRAME_RE.match(archive, response_start)
+        if frame is None:
+            # LOCAL PATCH (t_ec40d02e). The prompt frame drifted: archives written before the
+            # writer redacted ahead of measuring were masked afterwards (a phone-like epoch
+            # gained two chars), so the stamp misses the boundary. Recover the writer's frame
+            # from the end: the first response frame whose declared length reaches EOF exactly.
+            # A quoted frame validating that way would need its count to equal the rest of the doc.
+            frame = next(
+                (m for m in _RESPONSE_FRAME_RE.finditer(archive, prompt_frame.end())
+                 if len(archive) - m.end() == int(m.group(1)) + len(_RESPONSE_TERMINATOR)),
+                None)
         tail = archive[frame.end():] if frame is not None else ""
         # A missing or truncated writer-owned boundary is unusable.
         if (frame is None or len(tail) != int(frame.group(1)) + len(_RESPONSE_TERMINATOR)

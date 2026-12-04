@@ -2508,10 +2508,10 @@ def run_job(
             final_response = f"{setup.fallback_notice}\n\n{final_response}"
         # Keep final_response clean for delivery logic (empty = no delivery).
         logged_response = final_response if final_response else "(No response generated)"
-        # Text-file reads normalize newlines; count the same characters the
-        # context_from reader sees so quoted markers can never become boundaries.
-        framed_prompt = _normalize_newlines(prompt)
-        logged_response = _normalize_newlines(logged_response)
+        # LOCAL PATCH (t_ec40d02e): count the exact on-disk characters (newline-normalized and
+        # storage-redacted) the context_from reader sees, so quoted markers never become boundaries.
+        framed_prompt = _framed_text(prompt)
+        logged_response = _framed_text(logged_response)
         output = (
             _run_doc_header(job, job_name, job_id, framed_prompt,
                             prompt_stamp=f"{_PROMPT_FRAME}{len(framed_prompt)}\n")
@@ -4250,7 +4250,7 @@ from cron.scheduler_script import (
 from cron.scheduler_prompt import (
     _PROMPT_FRAME, _PROMPT_HEADING, _PROMPT_SEPARATOR, _RESPONSE_FRAME, _RESPONSE_HEADING,
     _RESPONSE_TERMINATOR, _block_and_pause_job, _build_job_prompt, _guard_job_credential_exfil,
-    _job_doc_header, _parse_wake_gate,
+    _framed_text, _job_doc_header, _parse_wake_gate,
 )
 from cron.scheduler_preflight import (
     BLOCKED_CONFIG_MARKER, BLOCKED_CONFIG_SILENT_MARKER, _cron_preflight_enabled,

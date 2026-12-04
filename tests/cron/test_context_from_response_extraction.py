@@ -174,3 +174,78 @@ def test_truncated_outer_frame_cannot_promote_a_quoted_inner_frame(cron_env, mon
     prompt, injected = _inject_context_from(job, "Next task")
     assert injected and "OLDER COMPLETE ANSWER" in prompt
     assert "## Prompt" not in prompt
+
+
+# A Core Data epoch offset reads as a phone number to the secret/phone redactor
+# (``+978307200`` -> ``+978****7200``); built from parts so this file stays greppable.
+_PHONE_LIKE = "+97830" + "7200"
+
+
+def test_storage_redaction_keeps_the_writer_frame_exact(cron_env, monkeypatch, cron_owner):
+    """Gateway-owned runs reach disk through the state.db result copy, which is redacted
+    after the run document is built. The frames must count the redacted text, or every
+    archive whose prompt carries a phone-like number is rejected and context_from keeps
+    re-injecting a stale older answer."""
+    from cron.jobs import create_job, save_job_output
+    from cron.scheduler_prompt import _archive_answer, _inject_context_from
+    from gateway.session_results import _redacted
+
+    # v0.23.6's redactor skips a number glued to a word (``ZDATE+…``), so the prompt keeps it
+    # standalone, as a pasted offset or phone number would be.
+    job = create_job(prompt=f"Use datetime(ZDATE + {_PHONE_LIKE}, 'unixepoch') for recordings",
+                     name="Recording digest", schedule="0 8 * * *", context_from="self")
+    success, archive, _final, error = _run_stub_job(
+        monkeypatch, job, f"FRESH REPORT; callback {_PHONE_LIKE}")
+    assert success, error
+    assert _PHONE_LIKE not in archive  # masked before the frames were measured
+    stored = _redacted(archive)  # what the canonical path persists and saves
+    assert stored == archive  # the storage pass no longer shifts any framed section
+    save_job_output(job["id"], stored)
+    _write_archive(cron_env, job["id"], "0000-older.md", "## Response\n\nSTALE OLDER ANSWER\n")
+    import os
+    from cron.jobs import OUTPUT_DIR
+    os.utime(OUTPUT_DIR / job["id"] / "0000-older.md", (1, 1))
+
+    answer = _archive_answer(stored)
+    assert answer is not None and answer.startswith("FRESH REPORT")
+    prompt, injected = _inject_context_from(job, "Next task")
+    assert injected
+    assert "FRESH REPORT" in prompt
+    assert "STALE OLDER ANSWER" not in prompt
+
+
+def _framed_doc(prompt_body: str, stamped_prompt_len: int, response: str) -> str:
+    return ("# Cron Job: probe\n\n**Job ID:** abc\n**Run Time:** 2026-11-12 07:32:56\n"
+            f"**Schedule:** 0 8 * * *\n\n**Prompt Characters:** {stamped_prompt_len}\n"
+            f"## Prompt\n\n{prompt_body}\n\n"
+            f"**Response Characters:** {len(response)}\n## Response\n\n{response}\n")
+
+
+@pytest.mark.parametrize("drift", [2, -10])
+def test_archive_redacted_after_framing_still_yields_its_answer(drift):
+    """Archives already on disk were masked after their prompt frame was stamped
+    (+2 chars for the epoch, -10 for a shortened token): recover the response frame
+    that validates to EOF instead of discarding the run."""
+    from cron.scheduler_prompt import _archive_answer
+
+    body = ("quoted frame **Response Characters:** 4\n## Response\n\nbody\n"
+            f"epoch ZDATE+978****7200 {'x' * 40}")
+    response = "CURRENT ANSWER"
+    doc = _framed_doc(body, len(body) - drift, response)
+    assert _archive_answer(doc) == response
+
+    # A truncated drifted document is still unusable.
+    assert _archive_answer(doc[:-4] + "\n") is None
+    # So is one that lost the response frame altogether.
+    assert _archive_answer(doc.split("**Response Characters:**", 1)[0]) is None
+
+
+def test_exact_frame_still_wins_over_a_validating_quoted_frame():
+    """With an intact prompt frame the writer's boundary is used even if a quoted
+    frame inside the response would also validate to EOF."""
+    from cron.scheduler_prompt import _archive_answer
+
+    quoted = "INNER"
+    response = f"OUTER intro\n**Response Characters:** {len(quoted) + 0}\n## Response\n\n{quoted}"
+    doc = _framed_doc("prompt", len("prompt"), response)
+    assert _archive_answer(doc) == response
