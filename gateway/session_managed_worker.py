@@ -27,6 +27,10 @@ STOP_ACK_SECONDS = 30
 # How long a lost attempt's board note may hold up settling its admission (the note is
 # advisory; a busy board's write finishes in the background).
 LOSS_RECORD_WAIT_S = 10
+# The bounded reasons a worker's own ``error`` frame may name (agent/managed_worker.py
+# ``_failure_reason``); anything else is a protocol violation. ``worker_persistence_stalled``:
+# the worker died of a session write its owner never answered (host overload).
+WORKER_FAILURE_REASONS = frozenset({'managed_worker_failed', 'worker_persistence_stalled'})
 # Own session (POSIX): a worker whose owner died kills its whole group (managed_worker
 # _die_with_owner); on Windows it exits itself.
 # detached-spawn: ok — covered: the worker kills its own group when its owner dies (_die_with_owner)
@@ -738,8 +742,9 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-                raise AuthorityRefusal('managed_worker_failed')
+            if (frame.get('type') == 'error' and set(frame) == {'type', 'reason'}  # LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1)
+                    and frame['reason'] in WORKER_FAILURE_REASONS):
+                raise AuthorityRefusal(frame['reason'])
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue

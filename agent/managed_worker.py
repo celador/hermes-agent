@@ -572,6 +572,7 @@ def main():
     if not logger.handlers:
         logger.addHandler(logging.StreamHandler(sys.stderr))
     logger.propagate = False
+    frame = None
     try:
         channel.send('hello', **hello())
         # Claimed inside the try so a failure still reaches the owner as an error frame instead of a
@@ -579,14 +580,30 @@ def main():
         controls_in = _claim_stdin_control()
         frame = validate_bootstrap(read_frame(controls_in))
         execute(frame, channel, controls_in)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        channel.send('error', reason=_failure_reason(frame, exc))
         return 1
     finally:
         channel.stream.close()
     return 0
+
+
+def _failure_reason(frame, exc):  # LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1)
+    """The bounded reason the owner books for this worker's loss. A session write whose owner never
+    answered (host overload) is named, and a Kanban attempt is re-booked as the neutral requeue, so
+    the card is retried without spending its failure budget instead of reading as a generic crash."""
+    from hermes_cli.turn_exit import owner_stall_flags
+    if not owner_stall_flags(exc):
+        return 'managed_worker_failed'
+    if frame is not None:
+        try:
+            from gateway.session_kanban import record_owner_stall
+            record_owner_stall(frame, exc)
+        except Exception:
+            logger.exception('owner-stall rebooking failed')
+    return 'worker_persistence_stalled'
 
 
 if __name__ == '__main__':

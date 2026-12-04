@@ -136,6 +136,10 @@ def is_fts_scoped_corruption_error(exc_or_str) -> bool:
 
 
 _PERSISTENCE_CAUSE_BY_PHRASE = (
+    # LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1): a managed worker's write whose owner never answered
+    # (agent/runtime_session_store.py): the owner process was stalled or unreachable, the outcome
+    # is unknown and nothing on disk is wrong.
+    (("worker_receipt_timeout", "owner_unavailable"), "owner_stall"),
     (("turn lease",), "turn_lease"),
     (("closed by compression",), "compression_closed"),
     (("being compressed", "compression lease"), "compression"),
@@ -158,7 +162,8 @@ def classify_persistence_error(exc_or_str) -> str:
     corruption to the FTS index (the transcript store is not damaged); "replaced" =
     main-file replacement; "deleted_wal" = a retired sidecar generation requiring
     capture inspection; "session_row_missing" = the session row was deleted under a
-    live agent (FK rejection; the flush recreates it).
+    live agent (FK rejection; the flush recreates it); "owner_stall" = a managed worker's
+    owner did not answer its write in time (host load, not storage).
 
     A contract error that declares its cause answers with it; any other error or string is
     classified by result code, then by phrase. Corruption comes BEFORE the lock/disk buckets

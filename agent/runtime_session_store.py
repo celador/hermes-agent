@@ -30,6 +30,23 @@ _RECOVERY_REDIAL_PAUSE_S = 1.0
 
 _worker_process = False
 
+# LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1): failure reasons whose outcome is unknown rather than
+# refused: the owner never answered (even after ``_send_entry``'s resends), or the worker could not
+# reach it. hermes_cli.turn_exit.owner_stall_flags uses this to requeue the card neutrally.
+TRANSIENT_PERSISTENCE_REASONS = frozenset({'worker_receipt_timeout', 'owner_unavailable'})
+
+
+def is_transient_persistence_error(exc):
+    """True when *exc* left a persistence call's outcome unknown because the owner was silent or
+    unreachable (a receipt that never arrived, a failed discovery, a dropped connection)."""
+    if isinstance(exc, (WorkerReceiptTimeout, WorkerOwnerUnavailable)) or str(exc) in TRANSIENT_PERSISTENCE_REASONS:
+        return True
+    try:
+        from websockets.exceptions import ConnectionClosed
+    except ImportError:  # the worker always has websockets; a test double may not
+        return False
+    return isinstance(exc, ConnectionClosed)
+
 
 def is_worker_process():
     """A successful self-registration makes this interpreter compute-only.

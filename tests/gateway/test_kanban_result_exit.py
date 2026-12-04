@@ -41,6 +41,9 @@ def _bound_claim(tmp_path, monkeypatch):
           for reason in ("rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout")],
         *[({"failed": True, "failure_reason": reason}, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
           for reason in ("auth", "auth_permanent", "model_not_found", "ssl_cert_verification", "upstream_blocked")],
+        # A session save the owner never answered (host overload) requeues; a storage fault counts.
+        ({"failed": True, "failure_reason": "session_persistence_failed:owner_stall"}, kb.KANBAN_RATE_LIMIT_EXIT_CODE),
+        ({"failed": True, "failure_reason": "session_persistence_failed:disk"}, 1),
     ],
 )
 def test_managed_result_persists_exact_worker_exit(tmp_path, monkeypatch, result, expected):
@@ -119,3 +122,27 @@ def test_managed_result_redacts_secrets_straddling_the_tail_cut(tmp_path, monkey
     output = session_kanban.worker_result(path, context)["last_output"]
     assert len(output) <= 500
     assert leaked not in output
+
+
+@pytest.mark.parametrize("error, expected, applied", [
+    (TimeoutError("worker_receipt_timeout"), kb.KANBAN_RATE_LIMIT_EXIT_CODE, True),
+    (RuntimeError("managed_finish_timeout"), 1, False),
+])
+def test_a_worker_dying_of_an_owner_stall_rebooks_its_attempt_as_the_neutral_requeue(
+        tmp_path, monkeypatch, error, expected, applied):
+    """The turn already recorded its own exit (here a failure); the close-time flush then dies on
+    a receipt the owner never sent. ``agent.managed_worker`` re-books the attempt as exit 75 so
+    the dispatcher requeues without spending the card's failure budget. Any other death keeps
+    the turn's booking."""
+    path, context = _bound_claim(tmp_path, monkeypatch)
+    monkeypatch.setattr(session_kanban, "_run_task_turns", lambda *_args: {"failed": True})
+    frame = {"policy": {"kanban_json": json.dumps(context)}}
+    session_kanban.run_worker_turns(SimpleNamespace(), frame, [])
+    assert session_kanban.worker_exit_code(path, context) == 1
+
+    from agent.managed_worker import _failure_reason
+    reason = _failure_reason(frame, error)
+    assert reason == ("worker_persistence_stalled" if applied else "managed_worker_failed")
+    assert session_kanban.worker_exit_code(path, context) == expected
+    # Outside Kanban (no carrier) the reason is still named, nothing is booked.
+    assert _failure_reason({"policy": {"kanban_json": None}}, error) == reason

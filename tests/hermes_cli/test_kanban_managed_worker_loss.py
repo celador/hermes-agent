@@ -306,3 +306,30 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+def test_a_worker_lost_to_an_owner_stall_requeues_without_a_failure(board):
+    """2026-11-28: ten cards' workers died of ``worker_receipt_timeout`` while the owner gateway's
+    loop stalled; each booked a crash and two in a row parked the card (``gave_up``). A worker
+    that dies that way re-books its attempt as exit 75 and names the loss
+    ``worker_persistence_stalled``: one tick requeues the card as ``rate_limited`` and leaves
+    ``consecutive_failures`` alone, the attempt note still says why."""
+    run_id = board.running("t_stall", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="worker_persistence_stalled")
+    lock, interpreter = board.state("t_stall")["claim_lock"], _absent_pid(base=3_970_000)
+    board.event("t_stall", run_id, "worker_bound", {"pid": interpreter, "claim_lock": lock}, NOW - 100)
+    board.event("t_stall", run_id, "worker_result", {"pid": interpreter, "claim_lock": lock, "exit_code": 1,
+                                                    "last_output": ""}, NOW - 30)
+    board.event("t_stall", run_id, "worker_result", {"pid": interpreter, "claim_lock": lock,
+                                                    "exit_code": kb.KANBAN_RATE_LIMIT_EXIT_CODE,
+                                                    "last_output": ""}, NOW - 29)
+    board.conn.execute("UPDATE tasks SET consecutive_failures = 1 WHERE id = 't_stall'")
+    board.conn.commit()
+    board.tick(failure_limit=2)
+    row, run = board.state("t_stall"), board.run(run_id)
+    assert row["status"] == "ready"
+    assert run["outcome"] == "rate_limited"
+    assert "managed worker lost: worker_persistence_stalled" in run["error"]
+    assert row["consecutive_failures"] == 1  # one earlier real crash, not two: no gave_up
+    kinds = [r["kind"] for r in board.conn.execute("SELECT kind FROM task_events WHERE task_id = 't_stall'")]
+    assert "gave_up" not in kinds

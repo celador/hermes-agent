@@ -79,6 +79,34 @@ _TERMINAL_TURN_EXIT_PREFIXES = ("max_iterations_reached",)
 
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 
+# LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1)
+#: A turn that failed because its owner never answered a session write (a stalled or
+#: overloaded gateway, ``agent/runtime_session_store.py``). Not a provider failure. Not retried
+#: in place on v0.23.6: upstream keeps a receipt timeout sticky after ``_send_entry``'s own
+#: 180 s resend window, so the next write would only re-raise it. The worker exits instead and
+#: ``hermes_cli.turn_exit`` books the neutral requeue (75), which spends no failure budget.
+_OWNER_STALL_REASON = "session_persistence_failed:owner_stall"
+_OWNER_STALL_MARKERS = ("worker_receipt_timeout", "owner_unavailable")
+
+
+def turn_failure_kind(result: Any) -> str:
+    """``"owner_stall"`` for a turn that died on a session write its owner never answered
+    (named by the finalizer's cause, or by the receipt-timeout text a mid-call write left in
+    the error), ``"session_save"`` for any other persistence failure, else ``"provider"``."""
+    if not isinstance(result, dict):
+        return "provider"
+    reason = str(result.get("failure_reason") or "")
+    if reason == _OWNER_STALL_REASON or any(m in str(result.get("error") or "") for m in _OWNER_STALL_MARKERS):
+        return "owner_stall"
+    return "session_save" if reason.startswith("session_persistence_failed") else "provider"
+
+
+_FAILURE_LABELS = {
+    "owner_stall": "session save stalled (the Hermes gateway did not answer in time)",
+    "session_save": "session save failure",
+    "provider": "provider failure",
+}
+
 
 def kanban_task_id() -> Optional[str]:
     """The dispatcher-set kanban task id, or ``None`` when this is not a worker run.
@@ -305,9 +333,15 @@ def build_recovery_nudge(result: Any, *, attempt: int, max_attempts: int,
     if isinstance(result, dict):
         error = _truncate(str(result.get("error") or result.get("final_response") or ""))
     task_id = _resolve_task_id(task_id) or "this task"
+    cause = (
+        "saving the session timed out because the Hermes gateway was overloaded and did not "
+        "answer in time; the model call itself did not fail"
+        if turn_failure_kind(result) == "owner_stall"
+        else "the API call failed after all retries"
+    )
     return (
-        "[System: the previous turn ended UNFINISHED — the API call failed after "
-        f"all retries and the turn was interrupted (recovery attempt {attempt}/{max_attempts}). "
+        f"[System: the previous turn ended UNFINISHED — {cause} and the turn was interrupted "
+        f"(recovery attempt {attempt}/{max_attempts}). "
         f"Error: {error or 'provider stream failure'}.\n\n"
         f"Task `{task_id}` is still `running`. This is the SAME session, with your full "
         "context — nothing you already read, wrote, or computed is lost. Do NOT start over.\n\n"
@@ -369,7 +403,8 @@ def recover_failed_kanban_turns(
         attempts += 1
         delay = recovery_delay_seconds(attempts)
         message = (
-            f"[kanban] provider failure on {_resolve_task_id(task_id) or 'task'} — retrying the turn in place "
+            f"[kanban] {_FAILURE_LABELS[turn_failure_kind(result)]} on {_resolve_task_id(task_id) or 'task'}"
+            " — retrying the turn in place "
             f"(attempt {attempts}/{max_recovery_attempts()}) after {int(delay)}s; session context preserved"
         )
         logger.warning("%s", message)
@@ -400,5 +435,6 @@ __all__ = [
     "recover_failed_kanban_turns",
     "recovery_delay_seconds",
     "should_recover_turn",
+    "turn_failure_kind",
     "worker_claim_is_live",
 ]

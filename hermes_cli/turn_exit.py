@@ -11,16 +11,20 @@ TRANSIENT_PROVIDER_REASONS = frozenset({
 TERMINAL_PROVIDER_REASONS = frozenset({
     "auth", "auth_permanent", "model_not_found", "ssl_cert_verification", "upstream_blocked",
 })
+# LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1)
+# Host walls: the worker's owner process did not answer a session write in time (host overload).
+# The card did nothing wrong, so like a quota wall it is requeued without spending its budget.
+TRANSIENT_HOST_REASONS = frozenset({"session_persistence_failed:owner_stall"})
 
 
 def turn_exit_code(
     result, *, kanban_worker: bool, credentials_rate_limited: bool = False,
-    credentials_terminal: bool = False,
+    credentials_terminal: bool = False, owner_stalled: bool = False,
     transient_reasons=TRANSIENT_PROVIDER_REASONS, terminal_reasons=TERMINAL_PROVIDER_REASONS,
 ) -> int:
     """Preserve completion, interruption and retryable/terminal provider outcomes."""
     if not isinstance(result, dict):
-        if credentials_rate_limited and kanban_worker:
+        if (credentials_rate_limited or owner_stalled) and kanban_worker:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
         if credentials_terminal and kanban_worker:
@@ -33,13 +37,27 @@ def turn_exit_code(
         return 0
     if kanban_worker:
         reason = result.get("failure_reason")
-        if reason in transient_reasons:
+        if reason in transient_reasons or reason in TRANSIENT_HOST_REASONS:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
         if reason in terminal_reasons:
             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     return 1
+
+
+def owner_stall_flags(exc) -> dict:  # LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1)
+    """``turn_exit_code`` kwargs for an exception that ended a managed worker: ``owner_stalled``
+    when a session write's outcome was left unknown by an owner that never answered (or could not
+    be reached), walking the cause chain like :func:`credential_failure_flags`."""
+    from agent.runtime_session_store import is_transient_persistence_error
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if is_transient_persistence_error(exc):
+            return {"owner_stalled": True}
+        exc = exc.__cause__ or exc.__context__
+    return {}
 
 
 def credential_failure_flags(exc) -> dict:

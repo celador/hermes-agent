@@ -287,7 +287,7 @@ def _run_worker_turns(agent, frame, history):
             return agent.run_conversation(frame['text'], conversation_history=history, **worker_display_kwargs(),
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+    from hermes_cli.turn_exit import credential_failure_flags, owner_stall_flags, turn_exit_code
     code, last_output = 1, ''
     try:
         result = _run_task_turns(agent, frame, history, context)
@@ -299,7 +299,7 @@ def _run_worker_turns(agent, frame, history):
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
         return result
     except Exception as exc:
-        code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc), **owner_stall_flags(exc))
         raise
     finally:
         _record_worker_result(context, code, last_output)
@@ -313,6 +313,20 @@ def record_start_failure(frame, exc):
         return
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
+
+
+def record_owner_stall(frame, exc):  # LOCAL PATCH (owner-stall neutral requeue, t_59fae3c1)
+    """The worker is dying of a session write its owner never answered (a host-load stall, not the
+    card's fault): re-book the attempt as the neutral requeue exit (75) so the dispatcher does not
+    spend the card's failure budget. The newest ``worker_result`` is the one the dispatcher reads.
+    Returns whether it applied."""
+    context = json.loads(frame['policy'].get('kanban_json') or 'null')
+    from hermes_cli.turn_exit import owner_stall_flags, turn_exit_code
+    flags = owner_stall_flags(exc)
+    if context is None or not flags:
+        return False
+    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **flags), '')
+    return True
 
 
 def _record_worker_result(context, code, last_output):
