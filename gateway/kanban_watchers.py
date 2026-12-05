@@ -298,7 +298,18 @@ class GatewayKanbanWatchersMixin:
                 # dispatch while paused; running workers finish naturally.
                 if not _kanban_dispatch_allowed():
                     bad_ticks = 0
+                elif getattr(self, "_draining", False):
+                    # LOCAL PATCH (kanban workers ride out a planned restart, t_f0a3d305): stop() has
+                    # begun. It refuses new card admissions and interrupts the cards it runs;
+                    # sweeping here books those deaths while this owner still lives. The
+                    # successor's first tick books them as restart casualties (requeued).
+                    bad_ticks = 0
                 else:
+                    # LOCAL PATCH (t_f0a3d305): a restart is pending ("restart when idle"). Cards
+                    # already running finish here; spawning new ones would keep the gateway busy
+                    # forever and starve the restart. Bookkeeping (crash sweep, reclaim,
+                    # promotion) still runs; nothing new is spawned or decomposed until it restarts.
+                    restart_pending = bool(getattr(self, "_restart_requested", False))
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
                     _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
@@ -307,12 +318,19 @@ class GatewayKanbanWatchersMixin:
                     # is what strands in-flight workers.
                     await _to_thread_process_service(dispatcher.refresh_caps, _load_config)
                     # See #49638.
-                    if _ad_enabled:
+                    if _ad_enabled and not restart_pending:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
-                    results = await _to_thread_process_service(dispatcher.tick_once)
+                    spawn_cap = dispatcher.settings.max_spawn
+                    if restart_pending:
+                        dispatcher.settings.max_spawn = 0
+                    try:
+                        results = await _to_thread_process_service(dispatcher.tick_once)
+                    finally:
+                        if restart_pending and dispatcher.settings.max_spawn == 0:
+                            dispatcher.settings.max_spawn = spawn_cap
                     any_spawned = _log_spawn_results(results)
                     ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
+                    bad_ticks = 0 if restart_pending else (bad_ticks + 1 if ready_pending and not any_spawned else 0)
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))
