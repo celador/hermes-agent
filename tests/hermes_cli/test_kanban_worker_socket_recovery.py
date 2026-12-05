@@ -204,10 +204,11 @@ async def test_connecting_is_not_an_answer(monkeypatch, _worker_env, clock):
     gateway_client.GatewayClientError("Gateway connection failed; no local fallback"),
     GUE("Gateway starting: deadline", "starting", "deadline"),
     GUE("Gateway inaccessible: invalid_control_peer", "inaccessible", "invalid_control_peer"),
-    gateway_client.GatewayRPCError("runtime_draining"),
-], ids=["refused", "starting", "control-reset", "draining"])
+], ids=["refused", "starting", "control-reset"])
 async def test_an_owner_silent_for_the_whole_budget_fails_the_worker(monkeypatch, _worker_env, clock, fault):
-    # Every restart shape still ends at OWNER_WAIT_S when it never clears.
+    # Every restart shape still ends at OWNER_WAIT_S when it never clears. LOCAL PATCH (t_f0a3d305):
+    # an owner that says it is draining (``runtime_draining``) gets the restart budget instead
+    # (test_kanban_worker_planned_restart.py).
     owner = _Owner(connects=[None], receipts=["pending", _disconnect()], after=fault)
 
     with pytest.raises(gateway_client.GatewayClientError, match=rf"owner silent for 1[89]\ds: {fault}"):

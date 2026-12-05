@@ -102,9 +102,12 @@ async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_
     monkeypatch.setattr(gateway_client, "connect_gateway", owner.connect())
 
     # The worker waits for the next owner without reading anything from the restarting one, and an
-    # owner that never comes back still fails it at OWNER_WAIT_S (which ends the turn it held).
-    with pytest.raises(gateway_client.GatewayClientError, match="owner silent"):
+    # owner that never comes back still fails it. LOCAL PATCH (t_f0a3d305): after
+    # restart_after_turn_timeout of the owner's own drain (the chat cap), not at OWNER_WAIT_S,
+    # which ended the very turn the drain was waiting for.
+    with pytest.raises(kanban_worker_client.OwnerRestartTimeout, match="restart_after_turn_timeout"):
         await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
+    assert clock[0] >= kanban_worker_client.live_drain_wait_s() > kanban_worker_client.OWNER_WAIT_S
     assert owner.receipts_in_wait == 0
     assert owner.dials > 2
 

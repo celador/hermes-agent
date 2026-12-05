@@ -24,6 +24,72 @@ from typing import Optional
 OWNER_WAIT_S = 180.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
+# LOCAL PATCH (kanban workers ride out a planned restart, t_f0a3d305)
+# A graceful restart (SIGUSR1, the dashboard, ``hermes update``) is "restart when idle": the owner
+# keeps running the card's turn and restarts once no work is in flight, and it refuses this worker
+# as ``draining`` (``restart_wait``, ``runtime_draining``; ``update_paused`` while an update holds
+# the install). Exiting at ``OWNER_WAIT_S`` there made ``_watch_submitter`` end the very turn the
+# restart was waiting for, and the card was booked a crash. Now:
+# * while the owner itself says it is draining around the live turn (``restart_wait`` /
+#   ``runtime_draining``), the worker waits up to ``agent.restart_after_turn_timeout`` from the
+#   first such answer (the cap chat turns get), so the card can finish inside the drain. Past it
+#   the worker gives up with ``OWNER_RESTART_EXIT_CODE``: the restart proceeds and the dispatcher
+#   requeues the card without counting a failure;
+# * once a restart has begun, every other restartable silence (owner gone, successor starting,
+#   ``update_paused``) is waited out for the whole restart (``restart_wait_budget``) plus
+#   ``UPDATE_INSTALL_MARGIN_S`` for an update's install step, never past ``RESTART_WAIT_CAP_S``.
+UPDATE_INSTALL_MARGIN_S = 900.0
+RESTART_WAIT_CAP_S = 4 * 3600.0
+_LIVE_DRAIN_REASONS = frozenset({'restart_wait', 'runtime_draining'})
+# Exit code of a worker a restart ended (``kanban_db.KANBAN_OWNER_RESTART_EXIT_CODE``): the
+# dispatcher requeues the card without counting a failure.
+OWNER_RESTART_EXIT_CODE = 79
+
+
+class OwnerRestartTimeout(Exception):
+    """The owner's restart outlasted the worker's wait (its drain cap, or the whole restart)."""
+
+
+def _restart_after_turn_s():
+    try:
+        from gateway.restart import parse_restart_after_turn_timeout
+        from hermes_cli.gateway import _agent_timeout_setting
+        value = _agent_timeout_setting('HERMES_RESTART_AFTER_TURN_TIMEOUT', 'restart_after_turn_timeout',
+                                       parse_restart_after_turn_timeout)
+        return float(value) if value else 1800.0
+    except Exception:  # health: allow BLE001 -- an unreadable config still gets the default cap
+        return 1800.0
+
+
+def live_drain_wait_s():
+    """Seconds a worker lets a draining owner keep its card's turn (``restart_after_turn_timeout``)."""
+    import math
+    cap = _restart_after_turn_s()
+    return RESTART_WAIT_CAP_S if not math.isfinite(cap) else min(max(cap, OWNER_WAIT_S), RESTART_WAIT_CAP_S)
+
+
+def owner_restart_wait_s():
+    """Seconds a worker waits for a successor once its owner began a restart."""
+    import math
+    try:
+        from hermes_cli.gateway_owner_restart import restart_wait_budget
+        budget = float(restart_wait_budget())
+    except Exception:  # health: allow BLE001 -- an unreadable config still gets a bounded wait
+        budget = 1800.0
+    if not math.isfinite(budget):
+        return RESTART_WAIT_CAP_S
+    return min(max(budget + UPDATE_INSTALL_MARGIN_S, live_drain_wait_s(), OWNER_WAIT_S), RESTART_WAIT_CAP_S)
+
+
+def _drain_reason(exc):
+    """The owner's own word that it is draining: ``restart_wait`` / ``update_paused`` / ... or
+    ``runtime_draining`` for an in-band refusal; None for anything else."""
+    from hermes_cli.gateway_client import GatewayRPCError, GatewayUnavailableError
+    if isinstance(exc, GatewayRPCError):
+        return 'runtime_draining' if str(exc) == 'runtime_draining' else None
+    if isinstance(exc, GatewayUnavailableError) and exc.state == 'draining':
+        return exc.reason_code or 'draining'
+    return None
 
 
 def admission_answer_budget():
@@ -41,6 +107,11 @@ class _Claim:
     answered: float  # monotonic time of the owner's last answer
     session_id: Optional[str] = None
     admission_id: Optional[str] = None
+    # LOCAL PATCH (kanban workers ride out a planned restart, t_f0a3d305)
+    # Monotonic time the owner first said it is draining since its last answer, else None.
+    restart_since: Optional[float] = None
+    # True once the owner said it is draining at any point of this attempt.
+    restarted: bool = False
 
     def silent_for(self):
         return time.monotonic() - self.answered
@@ -80,15 +151,33 @@ async def run(params, board_db):
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
             if not restartable(exc):
                 raise
-            if claim.silent_for() >= OWNER_WAIT_S:
+            # LOCAL PATCH (kanban workers ride out a planned restart, t_f0a3d305)
+            reason = _drain_reason(exc)
+            if claim.restart_since is None and reason:
+                claim.restart_since = time.monotonic()
+                claim.restarted = True
+                print(f'Kanban owner is restarting ({exc}); waiting for it', file=sys.stderr, flush=True)
+            if claim.restart_since is not None:
+                waited = time.monotonic() - claim.restart_since
+                if reason in _LIVE_DRAIN_REASONS and waited >= live_drain_wait_s():
+                    raise OwnerRestartTimeout(
+                        f'Kanban owner silent for {claim.silent_for():.0f}s: its restart waited {waited:.0f}s '
+                        f'(restart_after_turn_timeout) on this card; giving the turn up so it can proceed ({exc})') from exc
+                if waited >= owner_restart_wait_s():
+                    raise OwnerRestartTimeout(
+                        f'Kanban owner silent for {claim.silent_for():.0f}s: it began a restart '
+                        f'{waited:.0f}s ago and never came back ({exc})') from exc
+            elif claim.silent_for() >= OWNER_WAIT_S:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
                     f' (HTTP {status})' if status else '')
                 raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
-            return _exit_code(receipt, params, board_db)
+            return _exit_code(receipt, params, board_db, restarted=claim.restarted)
         failures = 1 if claim.answered != seen else failures + 1
+        if claim.answered != seen:  # LOCAL PATCH (t_f0a3d305): an answer ends the restart episode
+            claim.restart_since = None
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
         await asyncio.sleep(jittered_backoff(failures, base_delay=1.0, max_delay=8.0, jitter_ratio=1.0))
@@ -128,12 +217,22 @@ async def _await_receipt(client, params, board_db, claim):
     return receipt
 
 
-def _exit_code(receipt, params, board_db):
+def _exit_code(receipt, params, board_db, *, restarted=False):
     from hermes_cli.gateway_client import GatewayClientError
+    # LOCAL PATCH (kanban workers ride out a planned restart, t_f0a3d305): an attempt its owner
+    # restarted under that settled with no result of its own (its interpreter died with the old
+    # owner) or ``unknown`` is the restart's casualty: the dispatcher requeues the owner restart
+    # exit without counting a failure.
     if receipt['status'] == 'unknown':
+        if restarted:
+            print('Kanban owner restart: execution unknown after the owner restarted', file=sys.stderr)
+            return OWNER_RESTART_EXIT_CODE
         raise GatewayClientError('Kanban execution unknown; retained by owner')
     from gateway.session_kanban import worker_result
     result = worker_result(board_db, params)
+    if restarted and not result:
+        print('Kanban owner restart: the attempt ended with the old owner and left no result', file=sys.stderr)
+        return OWNER_RESTART_EXIT_CODE
     # The attempt's reply ends the log, as a one-shot worker's did: crash diagnostics quote it.
     if result.get('last_output'):
         print(result['last_output'])
@@ -169,6 +268,9 @@ def _submit():
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
+    except OwnerRestartTimeout as exc:  # LOCAL PATCH (t_f0a3d305): the host's restart, not the card's failure
+        print(f'Kanban owner restart: {exc}', file=sys.stderr)
+        return OWNER_RESTART_EXIT_CODE
     except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1
