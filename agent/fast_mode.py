@@ -120,6 +120,7 @@ def _error_text(api_error: Any) -> str:
     return str(getattr(api_error, "message", None) or api_error or "")
 
 
+# LOCAL PATCH (fast-mode credits 429 retries at normal speed; fallback events name the served route, t_5a782be8)
 def fast_mode_refusal(api_error: Any, api_kwargs: Any) -> str | None:
     """Why a 429 says fast speed can never work here, else None: ``"credits"`` (the account has no
     usage credits, which fast mode bills), ``"capacity"`` (a ``speed: "fast"`` request whose

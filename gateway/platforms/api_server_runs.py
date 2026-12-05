@@ -253,6 +253,7 @@ def _run_event(run_id: str, name: str, **fields: Any) -> dict[str, Any]:
     return {"event": name, "run_id": run_id, "timestamp": time.time(), **fields}
 
 
+# LOCAL PATCH (fast-mode credits 429 retries at normal speed; fallback events name the served route, t_5a782be8)
 def _make_provider_status_cb(self, run, loop: asyncio.AbstractEventLoop) -> Callable[..., None]:
     """The agent's ``status_callback`` for one run: a status line carrying a ``provider.status`` payload
     (a fallback switch naming the route that answers next, Fast mode refused and the turn continuing at

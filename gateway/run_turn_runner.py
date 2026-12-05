@@ -155,6 +155,7 @@ from gateway.run_turn_progress import GatewayTurnProgressMixin
 from gateway.session_execution import GatewaySessionAgentMixin
 
 
+# LOCAL PATCH (fast-mode credits 429 retries at normal speed; fallback events name the served route, t_5a782be8)
 def _settle_api_runtime_lock(agent, result, captured):
     """The served runtime of an API turn rides its usage, so ``run.completed`` names the provider/model
     that actually answered (after a ``fallback_providers`` switch too). A confirmed API model lock settles

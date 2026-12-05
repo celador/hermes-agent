@@ -78,6 +78,7 @@ def fallback_trigger_text(agent, reason: FailoverReason | None) -> str:
     return f"{label}: {detail}"
 
 
+# LOCAL PATCH (fast-mode credits 429 retries at normal speed; fallback events name the served route, t_5a782be8)
 def fallback_switch_notice(agent, reason: FailoverReason | None, old_model: str, old_provider: str,
                            fb_model: str, fb_provider: str, cooldown_seconds) -> str:
     """The switch line for a fallback route just bound (skipped chain entries never reach here), carrying

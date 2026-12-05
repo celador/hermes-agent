@@ -256,6 +256,7 @@ def recover_before_classification(
         if _recovered:
             return True, active_system_prompt
 
+    # LOCAL PATCH (fast-mode credits 429 retries at normal speed; fallback events name the served route, t_5a782be8)
     # Anthropic fast mode refused for good (no usage credits, or a fast-mode limit header of 0):
     # it can never succeed at fast speed and says nothing about the key's standard-speed limits.
     # Stop sending ``speed`` (this model; every model of this credential for credits) and retry now
