@@ -187,6 +187,13 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     return settled or (bool(pids) and _owner_process_gone(receipt))
 
 
+def owner_gone_for_run(conn, task_id) -> bool:  # LOCAL PATCH (t_f0a3d305)
+    """True when the profile owner that admitted the task's CURRENT run has exited (or its pid now
+    names another process): that owner stopped or restarted since it admitted the attempt."""
+    receipt = _owner_receipt(conn, task_id)
+    return bool(receipt) and _owner_process_gone(receipt)
+
+
 def owner_attempt_note(conn, task_id, lost=None) -> str:
     """One clause naming why the owner says the attempt ended, or ``""``.
 

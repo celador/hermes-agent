@@ -112,6 +112,9 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    owner_restarted: list[str] = field(default_factory=list)
+    """LOCAL PATCH (t_f0a3d305): task ids whose worker a gateway restart ended,
+    released to ``ready`` WITHOUT counting a failure (and without a cooldown)."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -221,6 +224,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("rate_limited", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
+    if code == _kb.KANBAN_OWNER_RESTART_EXIT_CODE:  # LOCAL PATCH (t_f0a3d305)
+        return ("owner_restart", code)
     return ("nonzero_exit", code)
 
 
@@ -928,7 +933,7 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     ).fetchall()
     for row in rows:
         outcome = row["outcome"] or ""
-        if outcome == "rate_limited":
+        if outcome in ("rate_limited", "owner_restart"):  # LOCAL PATCH (t_f0a3d305): owner_restart is neutral
             continue
         head = (row["error"] or "").partition(WORKER_OUTPUT_SEP)[0]  # never the worker's own words
         if outcome == "crashed" and (
@@ -1019,11 +1024,15 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    owner_restart: bool = False
+    """LOCAL PATCH (t_f0a3d305): the gateway restarted under the attempt — requeued, no failure."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
+        if self.owner_restart:
+            return "owner_restart"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1038,7 +1047,7 @@ def _classify_dead_worker(
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
     """
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
-    if task_id and not dead.rate_limited:
+    if task_id and not dead.rate_limited and not dead.owner_restart:
         worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
@@ -1092,6 +1101,9 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
+    if kind == "owner_restart":
+        return _owner_restart_dead(
+            pid, claimer, code, "the gateway began a restart and did not come back within the restart wait")
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential
         # revoked, model gone): every further spawn would hit the same wall, so
@@ -1117,12 +1129,61 @@ def _classify_dead_worker_exit(
     return _DeadWorker(kind, code, error_text, "crashed", event_payload)
 
 
+# LOCAL PATCH (kanban: a gateway restart requeues the card, t_f0a3d305)
+# The exit a card's interpreter records for an interrupted turn (``turn_exit_code``).
+_INTERRUPTED_EXIT_CODE = 130
+
+
+def _owner_restart_dead(pid: int, claimer: Optional[str], code: Optional[int], why: str) -> _DeadWorker:
+    """A worker the gateway's own restart ended: requeued with a resume note, never a failure."""
+    return _DeadWorker(
+        "owner_restart", code,
+        f"pid {pid}: a gateway restart ended this attempt ({why}); requeued without counting a "
+        "failure. The workspace is as the attempt left it: resume from it rather than redoing work.",
+        "owner_restart",
+        {"pid": pid, "claimer": claimer, "exit_code": code, "owner_restart": True},
+        owner_restart=True,
+    )
+
+
+def _apply_owner_restart(conn: sqlite3.Connection, task_id: str, pid: int, dead: _DeadWorker) -> _DeadWorker:
+    """Rebook an interrupted turn (exit 130 from the card's interpreter) as a gateway-restart
+    casualty when the owner that admitted the attempt is gone: that owner's stop interrupted it
+    (a drain past ``restart_after_turn_timeout``, a SIGTERM stop, the shutdown watchdog). An
+    interrupt under a live owner (an operator's stop) stays a crash."""
+    if dead.owner_restart or dead.kind != "nonzero_exit" or dead.code != _INTERRUPTED_EXIT_CODE:
+        return dead
+    from hermes_cli.kanban_owner_recovery import owner_gone_for_run
+    if not owner_gone_for_run(conn, task_id):
+        return dead
+    return _owner_restart_dead(pid, dead.event_payload.get("claimer"), dead.code,
+                               "the gateway that ran it stopped and interrupted the turn")
+
+
+def _owner_restart_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Trailing closed runs the gateway's restarts ended, newest first (``rate_limited`` skipped)."""
+    streak = 0
+    for row in conn.execute(
+            "SELECT outcome FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 20",
+            (task_id,)):
+        if row["outcome"] == "rate_limited":
+            continue
+        if row["outcome"] != "owner_restart":
+            break
+        streak += 1
+    return streak
+
+
 @dataclass
 class _CrashSweep:
     """Everything ``detect_crashed_workers`` collects inside its reclaim txn."""
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    # LOCAL PATCH (t_f0a3d305): requeued after a gateway restart (no failure counted) ...
+    owner_restarted: list[str] = field(default_factory=list)
+    # ... and those past ``KANBAN_OWNER_RESTART_LIMIT`` in a row, blocked after the txn.
+    owner_restart_limited: list[tuple[str, str]] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1162,7 +1223,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
-            apply_attempt_note(conn, row["id"], pid, dead)
+            dead = _apply_owner_restart(conn, row["id"], pid, dead)  # LOCAL PATCH (t_f0a3d305)
+            if not dead.owner_restart:
+                apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1201,7 +1264,12 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
                 )
-            if dead.rate_limited:
+            if dead.owner_restart:  # LOCAL PATCH (t_f0a3d305)
+                if _owner_restart_streak(conn, row["id"]) >= _kb.KANBAN_OWNER_RESTART_LIMIT:
+                    sweep.owner_restart_limited.append((row["id"], dead.error_text))
+                else:
+                    sweep.owner_restarted.append(row["id"])
+            elif dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
@@ -1302,11 +1370,23 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    # LOCAL PATCH (t_f0a3d305): a card the gateway's restarts ended KANBAN_OWNER_RESTART_LIMIT
+    # times in a row is held for an operator, named as such.
+    for tid, note in sweep.owner_restart_limited:
+        limit = _kb.KANBAN_OWNER_RESTART_LIMIT
+        if _record_task_failure(
+                conn, tid,
+                error=(f"a gateway restart ended {limit} attempts in a row; held for an operator so "
+                       f"it does not loop. Last: {note}"),
+                outcome="owner_restart", force_trip=True, release_claim=False, end_run=False,
+                event_payload_extra={"owner_restart_streak": limit}):
+            auto_blocked.append(tid)
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_owner_restarted = sweep.owner_restarted  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -2029,6 +2109,7 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.owner_restarted.extend(getattr(detect_crashed_workers, "_last_owner_restarted", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
