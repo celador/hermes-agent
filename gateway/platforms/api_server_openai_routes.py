@@ -878,6 +878,10 @@ class OpenAICompatRoutesMixin:
             body = await request.json()
         except Exception:
             return _error_response("Invalid JSON in request body", 400)
+        # LOCAL PATCH (Irios sender identity, t_b29f5a42): no X-Hermes-User-* headers = the OpenAI body
+        # ``user`` field names the sender for this request.
+        from gateway.platforms.api_server_sender import adopt_body_sender
+        adopt_body_sender(body)
         from gateway.platforms.api_server import _request_relay_metadata
         relay_metadata = _request_relay_metadata(body)
         messages = body.get("messages")
@@ -1386,6 +1390,9 @@ class OpenAICompatRoutesMixin:
             body = await request.json()
         except Exception:
             return _invalid_request("Invalid JSON in request body")
+        # LOCAL PATCH (Irios sender identity, t_b29f5a42): the body ``user`` field as the sender fallback.
+        from gateway.platforms.api_server_sender import adopt_body_sender
+        adopt_body_sender(body)
         raw_input = body.get("input")
         if raw_input is None:
             return _error_response("Missing 'input' field", 400)

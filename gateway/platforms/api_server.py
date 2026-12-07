@@ -581,7 +581,10 @@ def _request_turn_author(body: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Normalized body ``author``, None when absent or null, ValueError when not an object. It only labels memory."""
     raw = body.get("author")
     if raw is None:
-        return None
+        # LOCAL PATCH (Irios sender identity, t_b29f5a42): no explicit author = the request's human
+        # sender (X-Hermes-User-* headers, else the body ``user`` field), None without one.
+        from gateway.platforms.api_server_sender import adopt_body_sender, sender_turn_author
+        return sender_turn_author(adopt_body_sender(body))
     if not isinstance(raw, dict):
         raise ValueError("author must be an object")
     from agent.turn_author import parse_turn_author
@@ -627,7 +630,9 @@ def check_api_server_requirements() -> bool:
 
 _CORS_HEADERS = {
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Hermes-Session-Id"}
+    # LOCAL PATCH (Irios sender identity, t_b29f5a42): the sender headers (api_server_sender.py).
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Hermes-Session-Id, "
+                                    "X-Hermes-User-Id, X-Hermes-User-Name"}
 
 if AIOHTTP_AVAILABLE:
     @web.middleware
@@ -1523,10 +1528,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 from gateway.platforms.api_server_profile_prefix import rejection_response
                 return rejection_response(request)
             token = _api_request_profile.set(profile)
+            # LOCAL PATCH (Irios sender identity, t_b29f5a42): who is sending, from the request's
+            # X-Hermes-User-Id / X-Hermes-User-Name headers (a label, never an authorization).
+            from gateway.platforms.api_server_sender import api_request_sender, sender_from_headers
+            sender_token = api_request_sender.set(sender_from_headers(request.headers))
             try:
                 with self._profile_scope(profile):
                     return await handler(request)
             finally:
+                api_request_sender.reset(sender_token)
                 _api_request_profile.reset(token)
         return profile_prefix_middleware
 
@@ -2157,7 +2167,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         model_options: Optional[dict[str, Any]] = None, route: Optional[dict[str, Any]] = None,
         session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
         room_dispatch: Optional[dict[str, Any]] = None,
-        room_execution_policy: Optional[dict[str, Any]] = None) -> Any:
+        room_execution_policy: Optional[dict[str, Any]] = None,
+        sender: Optional[dict[str, Any]] = None) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
         ``gateway_session_key`` persists across transcripts (memory scope), unlike ``session_id``;
         ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
@@ -2214,8 +2225,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if request_reasoning_config is None:
             request_reasoning_config = GatewayRunner._load_reasoning_config(model)
         from gateway.platforms.api_server_store import adapter_persistence
+        # LOCAL PATCH (Irios sender identity, t_b29f5a42): this path renders no gateway session
+        # context, so the sender's "**User:**" line rides the ephemeral prompt, and the agent (session
+        # row, memory scoping) carries the sender's id/name instead of the owner's.
+        from gateway.platforms.api_server_sender import sender_context_note, sender_source_fields
+        if sender:
+            ephemeral_system_prompt = "\n\n".join(
+                part for part in (ephemeral_system_prompt, sender_context_note(sender)) if part)
+        sender_user_id, sender_user_name = sender_source_fields(sender) if sender else (None, None)
         agent_kwargs = {
             "model": model, **runtime_kwargs, **_checkpoint_agent_kwargs(user_config),
+            "user_id": sender_user_id, "user_name": sender_user_name,
             "max_iterations": max_iterations, "quiet_mode": True, "verbose_logging": False,
             "ephemeral_system_prompt": ephemeral_system_prompt or None,
             "enabled_toolsets": enabled_toolsets, "session_id": session_id,
@@ -2367,10 +2387,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "runs_idempotency": _api_runs._idempotency_capabilities(self, store_type=RunIdempotencyStore),
             **_STATIC_FEATURE_FLAGS,
             "run_unknown_resolution": getattr(runner, "session_authority", None) is not None,
-            "cors": bool(self._cors_origins)}
+            "cors": bool(self._cors_origins),
+            # LOCAL PATCH (Irios sender identity, t_b29f5a42): X-Hermes-User-Id/-Name are honoured.
+            "sender_identity": True}
+        from gateway.platforms.api_server_sender import sender_capabilities
         return web.json_response({
             "object": "hermes.api_server.capabilities", "platform": "hermes-agent",
             "model": self._model_name,
+            "senders": sender_capabilities(),
             "auth": {"type": "bearer", "required": bool(self._api_key)},
             "runtime": {
                 "mode": "server_agent", "tool_execution": "server", "split_runtime": False,
@@ -3646,9 +3670,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         already persisted: the transcript's unanswered tail row is adopted from ``conversation_history``
         as THIS turn's user message instead of being appended a second time
         (``agent.session_persistence.adopt_unanswered_turn``; #115325)."""
+        # LOCAL PATCH (Irios sender identity, t_b29f5a42): the request's sender, captured here in the
+        # request context (the executor thread below does not inherit it); internal turns have none.
+        from gateway.platforms.api_server_sender import current_sender, sender_turn_author
+        sender = current_sender()
+        if turn_author is None and sender is not None:
+            turn_author = sender_turn_author(sender)
         if getattr(self.gateway_runner, "session_authority", None) is not None:
             from gateway.session_api_turn import run_api_turn
-            return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history,
+            return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history, sender=sender,
                 ephemeral_system_prompt=ephemeral_system_prompt, session_id=session_id,
                 stream_delta_callback=stream_delta_callback, tool_progress_callback=tool_progress_callback,
                 tool_start_callback=tool_start_callback, tool_complete_callback=tool_complete_callback,
@@ -3686,7 +3716,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         reasoning_callback=reasoning_callback, status_callback=status_callback,
                         gateway_session_key=gateway_session_key, requested_model=requested_model,
                         requested_provider=requested_provider, model_options=model_options, route=route,
-                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock)
+                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
+                        sender=sender)
                     if agent_ref is not None:
                         agent_ref[0] = agent
                     if resume_unanswered_turn:

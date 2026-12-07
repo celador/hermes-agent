@@ -1286,7 +1286,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.session_api_turn import api_execution
         api = api_execution.get()
         if api is not None:
-            return api['settings'].get('ephemeral_system_prompt') or ''
+            prompt = api['settings'].get('ephemeral_system_prompt') or ''
+            # LOCAL PATCH (Irios sender identity, t_b29f5a42): an API turn renders no session context,
+            # so the bound source's sender ("**User:** Kathryn") rides the ephemeral prompt.
+            from gateway.platforms.api_server_sender import api_source_context_note
+            note = api_source_context_note(ctx.source)
+            if note and note not in prompt:
+                prompt = "\n\n".join(p for p in (prompt, note) if p)
+            return prompt
         combined = ctx.context_prompt or ""
         for extra in (
             (ctx.channel_prompt or "").strip(),

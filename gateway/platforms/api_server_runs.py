@@ -32,6 +32,7 @@ except ImportError:
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+from gateway.platforms import api_server_sender as _api_sender  # LOCAL PATCH (t_b29f5a42)
 from persistence import AuthorityRefusal
 
 
@@ -915,6 +916,9 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
         agent_kwargs=dict(
             ephemeral_system_prompt=instructions, session_id=session_id, gateway_session_key=gateway_session_key,
             route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
+            # LOCAL PATCH (Irios sender identity, t_b29f5a42): the request's sender (headers, else body
+            # ``user``, adopted by ``_request_turn_author`` above); room dispatches carry their own author.
+            sender=None if room_dispatch is not None else _api_sender.current_sender(),
             **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
         request_profile=_api_server._api_request_profile.get(),
         turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None)

@@ -152,14 +152,15 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
 
 
 def bind_api_session(authority, session_id, *, hosted_dispatch=None, declared_key=None, caller_key=None,
-                     walked_from=None):
+                     walked_from=None, sender=None):
     """Only the authenticated API edge may reserve an API source; never public RPC."""
     return run_steps(bind_api_steps(authority, session_id, hosted_dispatch=hosted_dispatch,
-                                    declared_key=declared_key, caller_key=caller_key, walked_from=walked_from))
+                                    declared_key=declared_key, caller_key=caller_key, walked_from=walked_from,
+                                    sender=sender))
 
 
 def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=None, caller_key=None,
-                   walked_from=None):
+                   walked_from=None, sender=None):
     """``bind_api_session`` as write steps (``run_steps``): the binding transaction is yielded.
 
     ``caller_key`` is this request's validated ``X-Hermes-Session-Key`` even when an explicit
@@ -169,7 +170,12 @@ def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=
 
     ``walked_from`` is the stored session a Responses/Runs chain continued from when the chain moved
     past it to *session_id* (``continued_api_session``): the fences it passed stay for good. If one
-    aged out since that lookup, the bind refuses with the retryable ``chain_moved``."""
+    aged out since that lookup, the bind refuses with the retryable ``chain_moved``.
+
+    ``sender`` (LOCAL PATCH t_b29f5a42, ``gateway/platforms/api_server_sender.py``) is the request's
+    ``{"id", "name"}``: a NEW binding's source carries it as ``user_id`` / ``user_name`` (row, session
+    context "**User:**", memory scoping); None keeps the owner's ``user_id='api'``. An existing binding
+    keeps the source it was bound with (the write below changes nothing for it)."""
     authority._require_admission_open()
     if not isinstance(session_id, str) or not session_id or _is_path_unsafe(session_id):
         raise AuthorityRefusal('invalid_params')
@@ -193,8 +199,12 @@ def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=
     # authority's own profile. Both ride the persisted source — ``source.profile`` places the runtime
     # (unset = launch profile, so a secondary's session would otherwise execute under the default's
     # scope) and ``transport_profile`` names the delivering bot after a restart.
+    # LOCAL PATCH (Irios sender identity, t_b29f5a42): the sender names a plain API session's user; a
+    # hosted room member's session stays the owner's.
+    from gateway.platforms.api_server_sender import sender_source_fields
+    user_id, user_name = sender_source_fields(sender if hosted_dispatch is None else None)
     source = SessionSource(platform=Platform.API_SERVER, chat_id=session_id,
-                           user_id='api', chat_type='dm', profile=_served_profile(authority))
+                           user_id=user_id, user_name=user_name, chat_type='dm', profile=_served_profile(authority))
     transport_profile = _pin_api_identity(authority.runner, source)
     route = authority.runner.session_store._generate_session_key(source)
     from gateway.session_lifecycle import _now

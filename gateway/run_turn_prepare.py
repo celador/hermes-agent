@@ -858,6 +858,16 @@ class GatewayTurnPrepareMixin:
         _vc_note = self._voice_channel_sidecar_note(event, source, session_key)
         if _vc_note:
             turn_sidecar_notes.append(_vc_note)
+        # LOCAL PATCH (Irios sender identity, t_b29f5a42): an API turn whose sender (X-Hermes-User-*)
+        # is not the person the session context names (a session opened before senders existed, or by
+        # another device) says who wrote it, on this turn only.
+        if source.platform == Platform.API_SERVER:
+            from gateway.session_api_turn import api_execution
+            from gateway.platforms.api_server_sender import turn_sender_note
+            _api = api_execution.get()
+            _sender_note = turn_sender_note(_api.get("turn_author") if _api else None, source.user_name)
+            if _sender_note:
+                turn_sidecar_notes.append(_sender_note)
 
         # Auto-analyze user images so the model gets a description plus the local path.
         message_text = await self._prepare_profile_scoped_inbound_message_text(

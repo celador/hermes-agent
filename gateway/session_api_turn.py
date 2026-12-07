@@ -182,12 +182,21 @@ def admit_api_steps(adapter, **kwargs):
     existing = store.sessions.get(sid)
     if existing is not None and existing.source not in ('api_server', 'bot_room'):
         raise AuthorityRefusal('permission_denied')
+    # LOCAL PATCH (Irios sender identity, t_b29f5a42): the request's sender (X-Hermes-User-* headers or
+    # body ``user``), passed by the door or read from the request context this drive inherited. It names
+    # the source of a session this admission binds and labels a turn that names no author of its own.
+    if 'sender' not in kwargs:
+        from gateway.platforms.api_server_sender import current_sender
+        kwargs['sender'] = current_sender()
     if kwargs.get('turn_author') is not None:
         from agent.turn_author import parse_turn_author
         author = parse_turn_author(kwargs['turn_author'])
         if author is None:
             raise AuthorityRefusal('invalid_params')
         payload['api_turn_v1']['turn_author'] = author
+    elif kwargs.get('sender') and not kwargs.get('room_dispatch'):
+        from gateway.platforms.api_server_sender import sender_turn_author
+        payload['api_turn_v1']['turn_author'] = sender_turn_author(kwargs['sender'])
     if kwargs.get('resume_unanswered_turn'):
         # The session-chat door's one policy-gated re-run (#115325): its failed attempt left this text as
         # the transcript's unanswered tail, which the turn adopts instead of appending it again.
@@ -229,7 +238,8 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
         from gateway.session_contract import SessionRef
         return authority, SessionRef(authority.profile_id, sid), admission_row(row)
     ref = yield from bind_api_steps(authority, sid, hosted_dispatch=kwargs.get("room_dispatch"), declared_key=declared_key,
-                                    caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'))
+                                    caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'),
+                                    sender=kwargs.get('sender'))  # LOCAL PATCH (t_b29f5a42)
     check_api_turn(authority, ref, payload)
     # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
     # deleted session's tombstone still spends a client key), and the session's settings for its later
