@@ -681,6 +681,15 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
     """
     if path.exists():
         return  # existing DB: a plain open, never a resurrection
+    # LOCAL PATCH (archivable default board, t_4178d714): an archived ``default`` (its
+    # ``boards/default/board.json`` says so) is not recreated at ``<root>/kanban.db`` either.
+    try:
+        default_db = (_kb.kanban_home() / "kanban.db").resolve(strict=False)
+        if path.resolve(strict=False) == default_db and _kb.read_board_metadata(_kb.DEFAULT_BOARD).get("archived"):
+            raise ValueError("kanban board 'default' is archived; refusing to recreate its database "
+                             "(pass --board <project board>)")
+    except OSError:
+        pass
     if board is None:
         # Default-DB and env-pinned paths never sit under a board dir, so a
         # board.json here means the current-board context resolved to that

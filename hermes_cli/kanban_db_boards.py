@@ -122,7 +122,11 @@ def create_board(
 def list_boards(*, include_archived: bool = True) -> list[dict]:
     """Metadata for every board: ``default`` first (always present), then
     ``boards/<slug>/`` dirs holding a ``kanban.db`` or ``board.json``, sorted."""
-    entries = [read_board_metadata(_kb.DEFAULT_BOARD)]
+    # LOCAL PATCH (archivable default board, t_4178d714): ``boards/default/board.json``
+    # ``"archived": true`` archives ``default`` like any other board, so the dispatcher,
+    # notifier, dashboard and ``boards list`` stop ticking and showing it. No flag: upstream.
+    default_meta = read_board_metadata(_kb.DEFAULT_BOARD)
+    entries = [] if (default_meta.get("archived") and not include_archived) else [default_meta]
     seen = {_kb.DEFAULT_BOARD}
     root = _kb.boards_root()
     if root.is_dir():

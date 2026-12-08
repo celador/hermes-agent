@@ -430,3 +430,34 @@ class TestBoardResurrection:
         assert meta["name"] == "My Board"
         assert "keepname" in [b["slug"] for b in kb.list_boards(include_archived=True)]
         assert "keepname" not in [b["slug"] for b in kb.list_boards(include_archived=False)]
+
+    # LOCAL PATCH (archivable default board, t_4178d714)
+    def test_archived_default_board_is_not_listed_or_recreated(self, fresh_home):
+        default_db = kb.kanban_home() / "kanban.db"
+        assert "default" in [b["slug"] for b in kb.list_boards(include_archived=False)]  # upstream without the flag
+        kb.write_board_metadata("default", archived=True)
+        assert "default" not in [b["slug"] for b in kb.list_boards(include_archived=False)]
+        assert "default" in [b["slug"] for b in kb.list_boards(include_archived=True)]
+        if default_db.exists():
+            default_db.unlink()
+        kb._INITIALIZED_PATHS.discard(str(default_db.resolve()))
+        with pytest.raises(ValueError, match="'default' is archived"):
+            kbc.connect(board="default")
+        with pytest.raises(ValueError, match="'default' is archived"):
+            kbc.connect()
+        assert not default_db.exists()
+        # A named board is untouched; un-archiving restores upstream behaviour.
+        kb.create_board("proj")
+        with kbc.connect_closing(board="proj") as conn:
+            conn.execute("SELECT 1").fetchone()
+        kb.write_board_metadata("default", archived=False)
+        with kbc.connect_closing() as conn:
+            conn.execute("SELECT 1").fetchone()
+        assert default_db.exists()
+
+    def test_archived_default_board_existing_db_still_opens(self, fresh_home):
+        with kbc.connect_closing(board="default") as conn:
+            tid = kb.create_task(conn, title="left over", assignee="x")
+        kb.write_board_metadata("default", archived=True)
+        with kbc.connect_closing(board="default") as conn:  # a guard can still move what is there
+            assert kb.get_task(conn, tid) is not None
