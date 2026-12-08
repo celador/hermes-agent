@@ -107,6 +107,8 @@ _BOARD_SPECS = [
         _arg("--color", help="Optional hex color (e.g. '#8b5cf6') for the dashboard"),
         _arg("--switch", action="store_true", help="Switch to the new board after creating it"),
         _arg("--default-workdir", help="Default workspace path for tasks created on this board"),
+        _arg("--project", help="Project (id or slug) the board belongs to; bound to it. Required for a new "
+                               "board when kanban.boards_require_project is on"),
     ], aliases=["new"], help="Create a new board"),
     _cmd("rm", [
         _SLUG,

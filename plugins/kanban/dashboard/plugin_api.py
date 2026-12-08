@@ -1307,6 +1307,9 @@ class CreateBoardBody(BaseModel):
     default_workdir: Optional[str] = None
     # Project (id or slug) scoping the board: default_workdir mirrors its primary repo, tasks inherit it.
     project_id: Optional[str] = None
+    # LOCAL PATCH t_78163717: project (id or slug) the board belongs to, bound without scoping its tasks;
+    # a new board needs one of the two when kanban.boards_require_project is on.
+    project: Optional[str] = None
     switch: bool = False
 
 
@@ -1445,7 +1448,8 @@ def create_board_endpoint(payload: CreateBoardBody):
         default_workdir = primary_path
     with _value_error_400():
         meta = kanban_db.create_board(
-            payload.slug, default_workdir=default_workdir, project_id=project_id, **_board_display_kwargs(payload))
+            payload.slug, default_workdir=default_workdir, project_id=project_id, project=payload.project,
+            **_board_display_kwargs(payload))
     if payload.switch:
         with _value_error_400():
             kanban_db.set_current_board(meta["slug"])

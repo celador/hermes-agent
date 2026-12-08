@@ -103,10 +103,16 @@ def write_board_metadata(
 def create_board(
     slug: str, *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, default_workdir: Optional[str] = None,
-    project_id: Optional[str] = None,
+    project_id: Optional[str] = None, project: Optional[str] = None,
 ) -> dict:
-    """Create board dir + DB + metadata (``mkdir -p`` semantics: existing board returns its metadata)."""
+    """Create board dir + DB + metadata (``mkdir -p`` semantics: existing board returns its metadata).
+    ``project`` (id or slug) binds the board to that project (``projects.board_slug``) without scoping
+    its tasks; with ``kanban.boards_require_project`` on a new board needs one (kanban_board_projects)."""
     normed = _kb._require_slug(slug)
+    # LOCAL PATCH (boards 1-1 with projects, t_78163717): validate before anything is written.
+    from hermes_cli import kanban_board_projects as _bp
+    new = not (_kb.board_exists(normed) and not read_board_metadata(normed).get("archived"))
+    bind_to = _bp.board_project_for_create(normed, project=project, project_id=project_id, new=new)
     # Explicit creation clears any archived tombstone at this slug (left by
     # remove_board(archive=True)) — otherwise _kb.init_db() below would rightly
     # refuse to recreate the archived board's DB (#43243).
@@ -116,6 +122,8 @@ def create_board(
     )
     # Touch the DB so list_boards() sees it immediately.
     _kb.init_db(board=normed)
+    if bind_to:
+        _bp.bind_created_board(normed, bind_to)
     return meta
 
 

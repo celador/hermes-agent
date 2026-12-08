@@ -105,6 +105,13 @@ def _now() -> int:
     return int(time.time())
 
 
+def _board_projects():
+    """The opt-in boards 1-1 with projects rule (LOCAL PATCH t_78163717); imported late (it imports us)."""
+    from hermes_cli import kanban_board_projects
+
+    return kanban_board_projects
+
+
 def _normalize_path(path: str) -> str:
     """Absolute, user-expanded, separator-normalized path (no trailing sep)."""
     p = os.path.abspath(os.path.expanduser(str(path).strip()))
@@ -242,12 +249,14 @@ def create_project(
             f"folder already belongs to project '{existing.slug}' ({existing.id}); "
             "switch to it instead of creating a duplicate"
         )
+    board_slug = normalize_slug(board_slug) if board_slug else None
+    _board_projects().check_board_free(conn, board_slug)  # LOCAL PATCH t_78163717: one project per board
     with write_txn(conn):
         conn.execute(
             "INSERT INTO projects (id, slug, name, description, icon, color, board_slug,  primary_path, created_at, archived) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
             (pid, _unique_slug(conn, slug_candidate), name, description, icon, color,
-             normalize_slug(board_slug) if board_slug else None, primary, now),
+             board_slug, primary, now),
         )
         conn.executemany(
             "INSERT INTO project_folders (project_id, path, label, is_primary, added_at) VALUES (?, ?, ?, ?, ?)",
@@ -282,6 +291,7 @@ def update_project(
             raise ValueError("project name must not be empty")
     if board_slug is not None:
         board_slug = normalize_slug(board_slug) if board_slug.strip() else ""
+        _board_projects().check_board_free(conn, board_slug, project_id)  # LOCAL PATCH t_78163717
     # (column, provided value, stored value) — "" clears icon/color/board_slug to NULL.
     fields = [
         (col, given, stored) for col, given, stored in (

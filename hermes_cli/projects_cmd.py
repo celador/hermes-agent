@@ -29,7 +29,9 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_create.add_argument("--primary", default=None, metavar="PATH", help="Primary repo path")
     for opt in ("--description", "--icon", "--color"):
         p_create.add_argument(opt, default=None)
-    p_create.add_argument("--board", default=None, metavar="SLUG", help="Bind a kanban board")
+    p_create.add_argument("--board", default=None, metavar="SLUG",
+                          help="Bind a kanban board (with kanban.boards_require_project on: default = the project slug, "
+                               "created if missing)")
     p_create.add_argument("--use", action="store_true", help="Set as the active project")
     p_list = sub.add_parser("list", aliases=["ls"], help="List projects")
     p_list.add_argument("--all", action="store_true", dest="include_archived", help="Include archived projects")
@@ -132,10 +134,14 @@ def _print_project(proj) -> None:
 
 @_db_command
 def _cmd_create(args, conn) -> int:
-    pid = pdb.create_project(
-        conn, name=args.name, slug=args.slug, folders=args.folders, primary_path=args.primary,
-        description=args.description, icon=args.icon, color=args.color, board_slug=args.board,
-    )
+    from hermes_cli import kanban_board_projects as bp
+
+    fields = dict(folders=args.folders, primary_path=args.primary, description=args.description,
+                  icon=args.icon, color=args.color)
+    if bp.enforced():  # LOCAL PATCH t_78163717: the project's board is made (or bound) with it
+        pid = bp.create_project_with_board(conn, name=args.name, slug=args.slug, board_slug=args.board, **fields)
+    else:
+        pid = pdb.create_project(conn, name=args.name, slug=args.slug, board_slug=args.board, **fields)
     if args.use:
         pdb.set_active(conn, pid)
     proj = pdb.get_project(conn, pid)
